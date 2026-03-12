@@ -1,0 +1,5 @@
+# Verilator Lint Skill - Python Dependencies
+# 本技能仅使用 Python 标准库，无需额外依赖
+
+# Python 3.6+ required
+# Verilator v4.0+ required (需单独安装)
