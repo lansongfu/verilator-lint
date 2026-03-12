@@ -117,6 +117,97 @@ class VerilatorLint:
         
         return result
     
+    def check_filelist(self, filelist_path: str, extra_args: List[str] = None) -> Dict[str, Any]:
+        """
+        使用 Filelist 检查多个文件
+        
+        Filelist 格式:
+        - 每行一个文件路径
+        - 以 # 开头的行为注释
+        - 可以包含 -I<dir> 等编译选项
+        
+        Returns:
+            包含检查结果的字典
+        """
+        result = {
+            "filelist": filelist_path,
+            "timestamp": datetime.now().isoformat(),
+            "verilator_version": self.version,
+            "success": False,
+            "error_count": 0,
+            "warning_count": 0,
+            "lint_warnings": [],
+            "syntax_errors": [],
+            "files_checked": [],
+            "summary": {},
+            "raw_output": ""
+        }
+        
+        if not os.path.exists(filelist_path):
+            result["error"] = f"Filelist 文件不存在：{filelist_path}"
+            return result
+        
+        # 读取 filelist
+        try:
+            with open(filelist_path, 'r', encoding='utf-8') as f:
+                files = []
+                for line in f:
+                    line = line.strip()
+                    # 跳过空行和注释
+                    if not line or line.startswith('#'):
+                        continue
+                    # 提取文件路径（跳过 -I 等选项）
+                    if not line.startswith('-'):
+                        files.append(line)
+                
+                result["files_checked"] = files
+        except Exception as e:
+            result["error"] = f"读取 Filelist 失败：{type(e).__name__}: {str(e)}"
+            return result
+        
+        # 构建 Verilator 命令
+        cmd = [
+            self.verilator_path,
+            "--lint-only",
+            "-Wall",
+            "-Wno-fatal",
+            "--timing",
+            "-f", filelist_path  # 使用 filelist
+        ]
+        
+        # 添加额外参数
+        if extra_args:
+            cmd.extend(extra_args)
+        
+        # 确定工作目录
+        workdir = os.path.dirname(os.path.abspath(filelist_path)) or "."
+        
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,  # filelist 可能检查多个文件，给更多时间
+                cwd=workdir
+            )
+            
+            result["raw_output"] = proc.stdout + proc.stderr
+            result["return_code"] = proc.returncode
+            
+            # 解析输出
+            self._parse_output(result, proc.stdout + proc.stderr)
+            
+            result["success"] = (result["error_count"] == 0)
+            
+        except subprocess.TimeoutExpired:
+            result["error"] = "Verilator 检查超时 (>300 秒)"
+        except FileNotFoundError:
+            result["error"] = f"未找到 Verilator: {self.verilator_path}"
+        except Exception as e:
+            result["error"] = f"检查失败：{type(e).__name__}: {str(e)}"
+        
+        return result
+    
     def _parse_output(self, result: Dict, output: str):
         """解析 Verilator 输出"""
         lines = output.split('\n')
@@ -205,9 +296,19 @@ def format_report(results: List[Dict], output_format: str = "text") -> str:
     total_warnings = 0
     
     for result in results:
-        filepath = result.get("file", "unknown")
-        output_lines.append(f"📄 文件：{filepath}")
-        output_lines.append("-" * 70)
+        # 支持 filelist 模式
+        if "filelist" in result:
+            filelist = result.get("filelist", "unknown")
+            files = result.get("files_checked", [])
+            output_lines.append(f"📋 Filelist: {filelist}")
+            output_lines.append(f"📄 检查文件：{len(files)} 个")
+            for f in files:
+                output_lines.append(f"   - {f}")
+            output_lines.append("-" * 70)
+        else:
+            filepath = result.get("file", "unknown")
+            output_lines.append(f"📄 文件：{filepath}")
+            output_lines.append("-" * 70)
         
         if "error" in result:
             output_lines.append(f"❌ {result['error']}")
@@ -265,15 +366,32 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
+  # 检查单个文件
   python3 verilator_lint.py design.v
+  
+  # 检查整个目录
   python3 verilator_lint.py ./src/rtl/ --output report.json
+  
+  # 使用 Filelist 检查多个文件
+  python3 verilator_lint.py --filelist filelist.f --output report.json
+  
+  # 添加 Include 路径
   python3 verilator_lint.py top.v --extra-args "-I./include"
+  
+  # Filelist 格式 (filelist.f):
+  #   # 这是注释
+  #   -I./include
+  #   src/top.v
+  #   src/module1.v
+  #   src/module2.v
         """
     )
     
     parser.add_argument(
         "input",
-        help="输入文件或目录路径"
+        nargs="?",
+        default=None,
+        help="输入文件或目录路径（如使用 --filelist 则可选）"
     )
     parser.add_argument(
         "--output", "-o",
@@ -291,6 +409,10 @@ def main():
         help="Verilator 可执行文件路径 (默认：verilator)"
     )
     parser.add_argument(
+        "--filelist", "-F",
+        help="Filelist 文件路径（包含所有 RTL 文件列表）"
+    )
+    parser.add_argument(
         "--extra-args",
         nargs=argparse.REMAINDER,
         help="传递给 Verilator 的额外参数"
@@ -305,19 +427,37 @@ def main():
         print(f"🔧 Verilator 版本：{lint.version}")
         print("")
     
-    # 检查输入
-    if not os.path.exists(args.input):
-        print(f"❌ 错误：路径不存在：{args.input}")
-        sys.exit(1)
+    # 检查输入模式
+    use_filelist = args.filelist is not None
     
-    print(f"🔍 开始检查：{args.input}")
-    print("-" * 70)
-    
-    # 执行检查
-    if os.path.isfile(args.input):
-        results = [lint.check_file(args.input, args.extra_args)]
+    if use_filelist:
+        # Filelist 模式
+        if not os.path.exists(args.filelist):
+            print(f"❌ 错误：Filelist 文件不存在：{args.filelist}")
+            sys.exit(1)
+        print(f"🔍 使用 Filelist: {args.filelist}")
+        print("-" * 70)
+        
+        # 使用 filelist 检查
+        results = [lint.check_filelist(args.filelist, args.extra_args)]
     else:
-        results = lint.check_directory(args.input, args.extra_args)
+        # 普通模式
+        if args.input is None:
+            print("❌ 错误：需要指定输入文件/目录或使用 --filelist")
+            sys.exit(1)
+        
+        if not os.path.exists(args.input):
+            print(f"❌ 错误：路径不存在：{args.input}")
+            sys.exit(1)
+        
+        print(f"🔍 开始检查：{args.input}")
+        print("-" * 70)
+        
+        # 执行检查
+        if os.path.isfile(args.input):
+            results = [lint.check_file(args.input, args.extra_args)]
+        else:
+            results = lint.check_directory(args.input, args.extra_args)
     
     # 生成报告
     report_text = format_report(results, args.format)
